@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>BridgeCall — 中文 ⇄ தமிழ் / English live video translation</title>
+  <meta name="description" content="Video calls with real-time speech translation between Chinese and Tamil or English, running on your own device." />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preconnect" href="https://huggingface.co" crossorigin />
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js" crossorigin />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main id="lobby" class="lobby">
+    <header class="brand">
+      <h1>BridgeCall</h1>
+      <p>Talk face to face across <b>中文</b> and <b>தமிழ் / English</b>. Speech is recognised, translated and voiced on your own device.</p>
+    </header>
+
+    <section class="card">
+      <fieldset>
+        <legend>I speak</legend>
+        <div class="roles">
+          <label class="role"><input type="radio" name="role" value="zh" /><span><b>中文</b><small>Chinese side</small></span></label>
+          <label class="role"><input type="radio" name="role" value="intl" /><span><b>தமிழ் / English</b><small>Tamil or English side</small></span></label>
+        </div>
+        <div id="lang-pick" class="seg" hidden>
+          <label><input type="radio" name="lang" value="ta" /><span>தமிழ் Tamil</span></label>
+          <label><input type="radio" name="lang" value="en" /><span>English</span></label>
+        </div>
+      </fieldset>
+
+      <fieldset class="row">
+        <label>Room <input id="room" autocomplete="off" spellcheck="false" /></label>
+        <label>Inference
+          <select id="mode">
+            <option value="auto">Auto</option>
+            <option value="browser">This device</option>
+            <option value="server">GPU server</option>
+          </select>
+        </label>
+        <label>Recognition
+          <select id="asr-tier">
+            <option value="accurate">Accurate</option>
+            <option value="fast">Fastest</option>
+          </select>
+        </label>
+        <label>Translation
+          <select id="mt-profile">
+            <option value="quality">Best (NLLB)</option>
+            <option value="lite">Lite (smaller)</option>
+          </select>
+        </label>
+        <label class="check"><input type="checkbox" id="headphones" /> I'm wearing headphones</label>
+      </fieldset>
+
+      <div id="plan" class="plan"></div>
+      <p id="gpu-note" class="note" hidden>This browser has no WebGPU, so models run on the CPU (slower). Chrome or Edge 121+ is recommended.</p>
+
+      <div id="preview" class="preview" hidden><video id="local-video" autoplay playsinline muted></video></div>
+      <div id="progress" class="progress"></div>
+      <div id="share-row" class="row share" hidden>
+        <input id="share" readonly />
+        <button id="copy" type="button" class="ghost">Copy invite</button>
+      </div>
+
+      <div class="actions">
+        <button id="prepare" type="button" disabled>Get ready</button>
+        <button id="join" type="button" class="primary" disabled>Loading models…</button>
+      </div>
+    </section>
+    <footer class="fine">Audio never leaves your device in “This device” mode — only text is sent to the other person.</footer>
+  </main>
+
+  <main id="call" class="call" hidden>
+    <div class="stage">
+      <figure id="them-tile" class="tile them">
+        <video id="them-video" autoplay playsinline></video>
+        <figcaption><span id="peer-lang">—</span> <span id="status" class="status">Connecting…</span></figcaption>
+      </figure>
+      <figure id="me-tile" class="tile me">
+        <video id="me-video" autoplay playsinline muted></video>
+        <figcaption>You · <span id="my-lang"></span></figcaption>
+      </figure>
+    </div>
+
+    <aside class="side">
+      <div id="captions" class="captions" aria-live="polite"></div>
+      <div class="meta">
+        <div><b id="latency">—</b><small id="latency-detail"></small></div>
+        <div class="kv"><span>Compute</span><span id="device">—</span></div>
+        <div class="kv"><span>Network RTT</span><span id="rtt">—</span></div>
+        <div class="kv"><span>Connection</span><span id="conn">new</span></div>
+      </div>
+    </aside>
+
+    <nav class="controls">
+      <div id="lang-switch" class="seg" hidden>
+        <button type="button" data-lang="ta">தமிழ்</button>
+        <button type="button" data-lang="en">English</button>
+      </div>
+      <button id="mic" type="button" class="round" title="Mute microphone">🎙</button>
+      <button id="cam" type="button" class="round" title="Turn camera off">📷</button>
+      <label class="slider" title="Volume of the original voice under the translation">Original voice <input id="original" type="range" min="0" max="100" value="25" /></label>
+      <button id="hangup" type="button" class="round danger" title="Leave call">✕</button>
+    </nav>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

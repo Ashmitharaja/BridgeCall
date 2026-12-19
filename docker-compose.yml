@@ -1,0 +1,51 @@
+# Production stack: TLS (Caddy) + app + TURN relay (coturn).
+#   DOMAIN=call.example.com TURN_SECRET=$(openssl rand -hex 32) docker compose up -d
+#   docker compose --profile cpu up -d     # in-browser inference only (small image)
+#   docker compose --profile gpu up -d     # + batched GPU inference fallback
+services:
+  app:
+    build: .
+    profiles: ["cpu"]
+    restart: unless-stopped
+    environment: &appenv
+      TURN_URLS: "turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp"
+      TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET}
+      ALLOWED_ORIGINS: https://${DOMAIN}
+
+  app-gpu:
+    build: { context: ., dockerfile: Dockerfile.gpu }
+    restart: unless-stopped
+    environment:
+      <<: *appenv
+      MAX_BATCH: "16"
+      MAX_WAIT_MS: "15"
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+    networks: { default: { aliases: [app] } }
+    profiles: ["gpu"]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment: { DOMAIN: "${DOMAIN}" }
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+
+  coturn:
+    image: coturn/coturn:4.6
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      -n --log-file=stdout --fingerprint --use-auth-secret
+      --static-auth-secret=${TURN_SECRET} --realm=${DOMAIN}
+      --listening-port=3478 --no-tls --no-dtls
+      --min-port=49160 --max-port=49200 --no-cli --no-multicast-peers
+      --denied-peer-ip=10.0.0.0-10.255.255.255 --denied-peer-ip=172.16.0.0-172.31.255.255
+      --denied-peer-ip=192.168.0.0-192.168.255.255
+
+volumes:
+  caddy-data:

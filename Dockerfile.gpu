@@ -1,0 +1,20 @@
+# Same app + batched GPU inference fallback (Whisper large-v3-turbo + NLLB-600M on
+# CTranslate2 int8_float16). For devices without WebGPU and for offline batch jobs.
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    ENABLE_INFERENCE=1 INFER_DEVICE=cuda MODEL_CACHE=/models-cache HF_HOME=/models-cache/hf
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/* && ln -sf /usr/bin/python3 /usr/local/bin/python
+WORKDIR /app
+COPY requirements.txt requirements-inference.txt ./
+RUN python -m pip install --no-cache-dir -r requirements-inference.txt
+COPY server ./server
+COPY web ./web
+COPY models/web ./models/web
+COPY scripts/prefetch_server_models.py ./scripts/
+# Bake weights into the image so containers start without hitting Hugging Face.
+ARG PREFETCH=1
+RUN if [ "$PREFETCH" = "1" ]; then python scripts/prefetch_server_models.py; fi
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=3s --start-period=180s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"
+CMD ["python", "-m", "uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--ws-max-size", "2097152"]

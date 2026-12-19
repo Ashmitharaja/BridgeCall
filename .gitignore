@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+models/server/
+.pytest_cache/
+# Large ML model files
+models/web/bridgecall/mms-tts-tam/onnx/model.onnx
