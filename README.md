@@ -64,11 +64,19 @@ Notes:
 
 ## Run locally
 
+The Tamil voice models are stored with [Git LFS](https://git-lfs.com), so install it before cloning:
+
 ```bash
+git lfs install
+git clone https://github.com/Ashmitharaja/BridgeCall.git
+cd BridgeCall
 pip install -r requirements.txt
-python scripts/export_mms_tts.py              # builds models/web/bridgecall/mms-tts-tam (needs torch, onnx)
 uvicorn server.app:app --port 8000
 ```
+
+To rebuild the Tamil voice instead of downloading it: `python scripts/export_mms_tts.py` (needs torch and onnx).
+
+A diagram of the whole pipeline is in [docs/BridgeCall_Pipeline.pdf](docs/BridgeCall_Pipeline.pdf).
 
 Open `http://localhost:8000`, pick a side, click **Get ready**, and send the invite link to the other person.
 Use Chrome or Edge 121+ for WebGPU. Without WebGPU it falls back to CPU (slower) or to the GPU server.

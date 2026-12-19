@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BridgeCall — Pipeline and Workflow</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", "Nirmala UI", "Microsoft YaHei", sans-serif; color: #1c2430; font-size: 10.5pt; line-height: 1.45; margin: 0; }
+  h1 { font-size: 22pt; margin: 0 0 2mm; letter-spacing: -0.01em; }
+  .sub { color: #5b6675; margin: 0 0 6mm; }
+  h2 { font-size: 14pt; margin: 7mm 0 3mm; padding-bottom: 1.5mm; border-bottom: 2px solid #e8a33d; break-after: avoid; }
+  p { margin: 0 0 3mm; }
+  pre { font-family: "Cascadia Mono", Consolas, "Microsoft YaHei", "Nirmala UI", monospace; font-size: 8.4pt; line-height: 1.38;
+        background: #f6f7f9; border: 1px solid #e1e4e8; border-left: 3px solid #e8a33d; border-radius: 4px; padding: 3mm 4mm; margin: 0 0 3mm;
+        white-space: pre; overflow: hidden; break-inside: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 0 0 3mm; font-size: 9.5pt; break-inside: avoid; }
+  th, td { text-align: left; padding: 1.6mm 2.5mm; border-bottom: 1px solid #e1e4e8; vertical-align: top; }
+  th { background: #1c2430; color: #fff; font-weight: 600; }
+  tr:nth-child(even) td { background: #fafbfc; }
+  tr.total td { font-weight: 700; background: #fdf3e3; }
+  code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; background: #f0f2f5; padding: 0 1mm; border-radius: 2px; }
+  .note { background: #fdf3e3; border-radius: 4px; padding: 2.5mm 4mm; margin: 0 0 3mm; }
+  .page-break { break-before: page; }
+  footer { margin-top: 6mm; color: #8a93a0; font-size: 8.5pt; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>BridgeCall — Pipeline and Workflow</h1>
+<p class="sub">Real-time video calls with speech translation between 中文 (Chinese) and தமிழ் / English.</p>
+
+<h2>1. Before the call (lobby)</h2>
+<pre>Open page ─► pick side (中文 or தமிழ்/English) ─► "Get ready"
+   │
+   ├─ Ask for camera + microphone
+   ├─ Ask the server for settings (/api/config): network relay addresses, is a GPU server available?
+   ├─ Check for WebGPU (graphics card in the browser) → GPU mode, otherwise CPU mode
+   └─ Download the AI models into the browser (cached after the first time)
+        • Speech worker: Whisper (speech → text) + NLLB (translation)
+        • Voice worker:  MMS-TTS (text → speech) in MY language
+        • Background:    the other language's models, so switching mid-call is instant</pre>
+
+<h2>2. Connecting the call</h2>
+<pre>Browser A ──WebSocket──► Server (signaling only) ◄──WebSocket── Browser B
+          "I'm in room X"                     "I'm in room X"
+                  ◄────── exchange connection details ──────►
+
+Then directly browser ⇄ browser (WebRTC, peer-to-peer):
+   • Video + original voice
+   • Data channel: transcripts and translations (text only)</pre>
+<p>The server only introduces the two browsers. Video, voice and text go directly between them, or through the TURN relay if a firewall blocks the direct path.</p>
+
+<h2>3. The translation loop (every sentence)</h2>
+<p>Example: the English speaker says something to the Chinese speaker.</p>
+<pre> ENGLISH SPEAKER'S BROWSER                                CHINESE SPEAKER'S BROWSER
+ ─────────────────────────                                ─────────────────────────
+ ① Microphone
+      │
+ ② Silero VAD: detects speech, waits for a ~0.45 s pause
+      │  (cuts long talking into ~8 s chunks)
+      ▼
+ ③ Whisper (WebGPU, int4)          "Can we meet at ten?"
+      │  ── sends the original text early as a caption ──────►  shows caption
+      ▼
+ ④ NLLB translation (int8)         "我们可以十点见面吗？"
+      │
+      └── sends {text, translation} over the data channel ──►  ⑤ shows Chinese caption
+                                                                     │
+                                                              ⑥ Voice: Chinese system voice
+                                                                 (Tamil/English: MMS-TTS on GPU,
+                                                                  spoken sentence by sentence)
+                                                                     │
+                                                              ⑦ Playback: lowers the original
+                                                                 English voice to 6%, plays
+                                                                 the translation on top
+                                                                     │
+                                                              ⑧ While it plays, this side's
+                                                                 mic is ignored (unless
+                                                                 "headphones" is ticked)</pre>
+<p>The reverse direction is the same with the roles swapped. Each person's browser translates <b>their own</b> speech. Only a few bytes of text cross the network, and your audio is never uploaded for translation.</p>
+
+<h2 class="page-break">4. Which file does what</h2>
+<table>
+  <tr><th>Step</th><th>File</th></tr>
+  <tr><td>Lobby, call screen, wiring everything together</td><td><code>web/js/app.js</code></td></tr>
+  <tr><td>Model choices and sizes</td><td><code>web/js/config.js</code></td></tr>
+  <tr><td>② Speech detection + ⑦ ⑧ playback and ducking</td><td><code>web/js/audio.js</code></td></tr>
+  <tr><td>③ ④ Speech → text → translation (background thread)</td><td><code>web/js/speech-worker.js</code></td></tr>
+  <tr><td>⑥ Text → speech (background thread)</td><td><code>web/js/voice-worker.js</code></td></tr>
+  <tr><td>Peer-to-peer connection and data channel</td><td><code>web/js/rtc.js</code></td></tr>
+  <tr><td>Signaling, settings, serving the page and models</td><td><code>server/app.py</code>, <code>server/signaling.py</code></td></tr>
+</table>
+
+<h2>5. Optional GPU-server path</h2>
+<p>Used when a device has no WebGPU, or when the server is deployed with a GPU (<code>ENABLE_INFERENCE=1</code>).</p>
+<pre>Browser ──audio or text──► /ws/infer ──► Batcher (groups requests from ALL calls for ≤15 ms)
+                                             ├─► Whisper large-v3-turbo (int8, one batched GPU call)
+                                             └─► NLLB-600M (int8, one batched GPU call)
+Browser ◄──text + translation──┘</pre>
+<p>The voice is still made in the browser. The same engine runs offline batch jobs (<code>scripts/batch_translate.py</code> or <code>POST /api/v1/batch</code>). Server files: <code>server/inference.py</code>, <code>server/batching.py</code>.</p>
+
+<h2>6. Where the time goes</h2>
+<p>Measured on a laptop with Intel integrated graphics.</p>
+<table>
+  <tr><th>Step</th><th>Time</th></tr>
+  <tr><td>Pause detection</td><td>~0.45 s</td></tr>
+  <tr><td>Whisper (5–6 s sentence)</td><td>~1.0 s (Fastest) / ~1.9 s (Accurate)</td></tr>
+  <tr><td>Translation</td><td>0.2–0.3 s (Lite) / 1.4–2.7 s (NLLB on CPU), ~0.05 s on a GPU server</td></tr>
+  <tr><td>Network</td><td>a few ms to ~100 ms</td></tr>
+  <tr><td>Voice starts</td><td>~0.5–0.65 s</td></tr>
+  <tr class="total"><td>Total, end of sentence → hearing it</td><td>about 2–3.5 s on this laptop; less with a desktop graphics card</td></tr>
+</table>
+
+<footer>BridgeCall · Pipeline and Workflow</footer>
+</body>
+</html>
