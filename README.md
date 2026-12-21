@@ -67,7 +67,7 @@ docker run -d --name bridgecall -p 8000:8000 -v bridgecall-data:/data -e ADMIN_T
 docker exec bridgecall python -m server.keys create owner
 ```
 
-Open http://localhost:8000. The image (~5 GB) has every model built in, so it starts offline in
+Open http://localhost:8000. The image (~3.5 GB) has every model built in, so it starts offline in
 about a minute and needs about 3 GB of RAM. API keys live in the `/data` volume.
 
 Production with HTTPS and a TURN relay (`deploy/Caddyfile`, coturn):

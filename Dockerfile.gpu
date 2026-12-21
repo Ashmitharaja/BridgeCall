@@ -17,4 +17,4 @@ ENV HF_HUB_OFFLINE=1 PORT=8000 FORWARDED_ALLOW_IPS="*"
 VOLUME /data
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=180s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"
-CMD uvicorn server.app:app --host 0.0.0.0 --port ${PORT} --proxy-headers --ws-max-size 2097152
+CMD ["sh", "-c", "exec uvicorn server.app:app --host 0.0.0.0 --port ${PORT} --proxy-headers --ws-max-size 2097152"]
