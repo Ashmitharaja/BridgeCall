@@ -1,8 +1,11 @@
-# Server-side fallback inference (GPU recommended). CTranslate2 int8 / int8_float16.
+# Model server: Whisper + NLLB on CTranslate2 (int8), MMS/Piper voices on ONNX Runtime.
 -r requirements.txt
-numpy>=1.26
-ctranslate2>=4.5
-faster-whisper>=1.1
-transformers>=4.45
-sentencepiece>=0.2
-huggingface_hub>=0.25
+numpy>=2,<3
+ctranslate2~=4.9
+faster-whisper~=1.2
+transformers>=5.0,<6
+sentencepiece~=0.2
+huggingface_hub>=1.0
+onnxruntime~=1.32
+piper-tts~=1.9
+av>=14

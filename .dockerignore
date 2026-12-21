@@ -1,5 +1,10 @@
 .git
 .venv
 **/__pycache__
-models/server
+.pytest_cache
+models
+data
 tests
+docs
+cloudflare
+*.pdf

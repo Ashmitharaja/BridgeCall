@@ -94,6 +94,8 @@ export class Call extends EventTarget {
   _createPC() {
     const pc = (this.pc = new RTCPeerConnection({ iceServers: this.iceServers, bundlePolicy: 'max-bundle' }));
     for (const track of this.localStream.getTracks()) pc.addTrack(track, this.localStream);
+    // Voice-only side (camera busy/missing) still receives the other person's video.
+    if (!this.localStream.getVideoTracks().length) pc.addTransceiver('video', { direction: 'recvonly' });
 
     // Pre-negotiated channel (same id on both sides): exists immediately, no extra round trip.
     // Unordered + no retransmits after 2 attempts: a late caption is worse than a lost one.

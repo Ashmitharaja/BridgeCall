@@ -97,3 +97,8 @@ figcaption { position: absolute; left: 12px; bottom: 10px; background: rgba(0,0,
   .prog { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; scroll-behavior: auto !important; } }
+
+/* API key + invite options (server-side inference) */
+.row .grow { flex: 2 1 260px; }
+.fine-check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--muted, #9aa3b2); }
+[hidden] { display: none !important; }

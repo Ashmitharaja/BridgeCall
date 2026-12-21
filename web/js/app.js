@@ -1,36 +1,34 @@
-// BridgeCall controller: lobby -> model preload -> call -> live speech translation.
+// BridgeCall controller: lobby -> server check -> call -> live speech translation.
 //
-// Each side translates ITS OWN speech (Whisper + MT run where the voice is captured) and
-// sends text over the data channel; the listener synthesizes it in THEIR language.
-// Compute is split evenly, audio never leaves the device, and the payload is a few bytes.
-import { LANGS, asrModel, mtModel, ttsModel, defaultAsrTier } from './config.js';
+// No AI runs in the browser. Each side sends ITS OWN speech to the BridgeCall server
+// (Whisper -> NLLB, batched with everyone else's) and passes the text to the other person
+// over the WebRTC data channel; the listener asks the server to voice it in THEIR language.
+import { LANGS } from './config.js';
 import { Call } from './rtc.js';
 import { SpeechCapture, Playback } from './audio.js';
 import { ServerInference } from './server-infer.js';
 
 const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
+const hash = new URLSearchParams(location.hash.slice(1)); // #k=<api key> in invite links (never sent to servers)
 
 const state = {
   role: params.get('role') === 'zh' ? 'zh' : params.get('role') === 'intl' ? 'intl' : null,
   intlLang: params.get('lang') === 'ta' ? 'ta' : 'en',
   room: params.get('room') || randomRoom(),
   peerLang: null, // what the other person speaks/hears
-  device: 'wasm',
-  mode: localStorage.getItem('bc.mode') || 'auto', // auto | browser | server
-  mtProfile: localStorage.getItem('bc.mt') || 'quality', // quality (NLLB) | lite (opus-mt for en)
+  apiKey: hash.get('k') || localStorage.getItem('bc.key') || '',
+  keyRequired: true,
   headphones: localStorage.getItem('bc.headphones') === '1',
-  asrTier: localStorage.getItem('bc.asr') || null, // null -> per-language default
-  serverInference: false,
   iceServers: [],
-  ready: new Set(),
-  progress: new Map(),
   segSeq: 0,
   latency: [],
 };
+if (hash.get('k')) {
+  localStorage.setItem('bc.key', state.apiKey);
+  history.replaceState(null, '', location.pathname + location.search); // keep the key out of the address bar
+}
 
-const speechWorker = new Worker(new URL('./speech-worker.js', import.meta.url), { type: 'module' });
-const voiceWorker = new Worker(new URL('./voice-worker.js', import.meta.url), { type: 'module' });
 const server = new ServerInference();
 const playback = new Playback();
 let call = null;
@@ -43,132 +41,16 @@ function randomRoom() {
   return Array.from(a, (b) => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 }
 
-const asrTier = () => state.asrTier || defaultAsrTier(myLang());
 const myLang = () => (state.role === 'zh' ? 'zh' : state.intlLang);
 const targetLang = () => (state.role === 'zh' ? state.peerLang || 'en' : 'zh');
-// Translation text goes to the GPU server when one is deployed (Auto/Server modes): a few
-// bytes per sentence, ~50 ms batched, versus 1-3 s for NLLB on a laptop CPU.
-const serverMT = () => state.serverInference && state.mode !== 'browser';
-const localMT = () => !useServerASR() && !serverMT();
-const useServerASR = () => state.mode === 'server' || (state.mode === 'auto' && state.device !== 'webgpu' && state.serverInference);
-
-// ---------------------------------------------------------------- worker plumbing
-const waiters = new Map(); // key -> [resolve, reject][]
-function whenReady(key) {
-  if (state.ready.has(key)) return Promise.resolve();
-  return new Promise((res, rej) => {
-    if (!waiters.has(key)) waiters.set(key, []);
-    waiters.get(key).push([res, rej]);
-  });
-}
-
-function onWorkerMessage(e) {
-  const m = e.data;
-  switch (m.type) {
-    case 'progress': {
-      const p = state.progress.get(m.key) || {};
-      p[m.file] = [m.loaded, m.total];
-      state.progress.set(m.key, p);
-      renderProgress();
-      break;
-    }
-    case 'ready':
-      state.ready.add(m.key);
-      state.progress.delete(m.key);
-      (waiters.get(m.key) || []).forEach(([res]) => res());
-      waiters.delete(m.key);
-      renderProgress();
-      break;
-    case 'error':
-      console.error('worker error', m);
-      if (m.id && pendingResults.has(m.id)) {
-        pendingResults.get(m.id)({ type: 'dropped', reason: 'error' });
-        pendingResults.delete(m.id);
-        toast(`Translation error: ${m.message}`);
-      }
-      if (m.key) {
-        (waiters.get(m.key) || []).forEach(([, rej]) => rej(new Error(m.message)));
-        waiters.delete(m.key);
-        toast(`Model ${m.key} failed: ${m.message}`);
-      }
-      break;
-    default:
-      pendingResults.get(m.id)?.(m);
-  }
-}
-speechWorker.onmessage = onWorkerMessage;
-voiceWorker.onmessage = onWorkerMessage;
-const pendingResults = new Map();
-
-function loadMT(src, tgt) {
-  const key = `mt:${src}-${tgt}`;
-  if (!state.ready.has(key) && !state.progress.has(key)) {
-    state.progress.set(key, {});
-    speechWorker.postMessage({ type: 'load', kind: 'mt', src, tgt });
-  }
-  return whenReady(key);
-}
-function loadTTS(lang) {
-  const key = `tts:${lang}`;
-  if (!state.ready.has(key) && !state.progress.has(key)) {
-    state.progress.set(key, {});
-    voiceWorker.postMessage({ type: 'load', lang });
-  }
-  return whenReady(key);
-}
-function loadASR() {
-  if (!state.ready.has('asr') && !state.progress.has('asr')) {
-    state.progress.set('asr', {});
-    speechWorker.postMessage({ type: 'load', kind: 'asr' });
-  }
-  return whenReady('asr');
-}
-
-// ---------------------------------------------------------------- model planning
-async function prepareModels() {
-  const gpu = !!navigator.gpu && !!(await navigator.gpu.requestAdapter().catch(() => null));
-  state.device = gpu && state.mode !== 'server' ? 'webgpu' : 'wasm';
-  const init = await new Promise((res) => {
-    const h = (e) => e.data.type === 'init' && (speechWorker.removeEventListener('message', h), res(e.data));
-    speechWorker.addEventListener('message', h);
-    speechWorker.postMessage({ type: 'init', device: state.device, tier: asrTier(), profile: state.mtProfile });
-  });
-  state.device = init.device;
-  voiceWorker.postMessage({ type: 'init', device: state.device }); // processed before any load (FIFO)
-  $('#device').textContent = `${init.device === 'webgpu' ? 'WebGPU' : 'CPU (WASM)'}${init.f16 ? ' · fp16' : ''}`;
-
-  const jobs = [loadTTS(myLang())];
-  if (!useServerASR()) jobs.push(loadASR());
-  if (localMT()) jobs.push(loadMT(myLang(), targetLang()));
-  await Promise.all(jobs);
-  // Background-preload the other language so a mid-call switch is instant (desktop only).
-  if ((navigator.deviceMemory || 8) >= 8) {
-    if (state.role === 'zh') localMT() && loadMT('zh', targetLang() === 'en' ? 'ta' : 'en').catch(() => {});
-    else {
-      const other = state.intlLang === 'en' ? 'ta' : 'en';
-      loadTTS(other).catch(() => {});
-      if (localMT()) loadMT(other, 'zh').catch(() => {});
-    }
-  }
-}
-
-function gpuLikely() {
-  return state.device === 'webgpu' || (!!navigator.gpu && state.mode !== 'server');
-}
 
 function planSummary() {
-  const lang = myLang();
-  const rows = [];
-  if (useServerASR()) rows.push(['Speech → text → translation', 'GPU server (batched, int8)']);
-  else {
-    const a = asrModel(gpuLikely() ? 'webgpu' : 'wasm', true, asrTier());
-    rows.push(['Speech recognition', `${a.id.split('/')[1]} · ${Object.values(a.dtype).join('/')} · ~${a.approxMB} MB`]);
-    const m = mtModel(lang, targetLang(), state.mtProfile);
-    rows.push(['Translation', serverMT() ? 'NLLB-600M on GPU server (text only, batched)' : `${m.id.split('/')[1]} · int8 · ~${m.approxMB} MB`]);
-  }
-  const t = ttsModel(lang, gpuLikely() ? 'webgpu' : 'wasm');
-  rows.push(['Voice', t.webspeech ? 'System voice (no download)' : `${t.id.split('/')[1]} · ${t.dtype === 'q8' ? 'int8' : t.dtype} · ~${t.approxMB} MB`]);
-  return rows;
+  return [
+    ['Speech recognition', 'Whisper · on the BridgeCall server'],
+    ['Translation', 'NLLB-200 · on the BridgeCall server'],
+    ['Voice', `${myLang() === 'ta' ? 'MMS Tamil' : 'Piper'} · on the BridgeCall server`],
+    ['Downloads to this device', 'None'],
+  ];
 }
 
 // ---------------------------------------------------------------- speaking
@@ -181,37 +63,20 @@ async function onSegment({ audio, endedAt }) {
   setSpeaking(false);
   let res;
   try {
-    if (useServerASR()) {
-      res = await server.speechToTranslation(audio, src, tgt);
-    } else {
-      res = await new Promise((resolve) => {
-        pendingResults.set(id, (m) => {
-          if (m.type === 'transcript') {
-            updateBubble(bubble, m.text, '…');
-            call.sendData({ t: 'partial', id, text: m.text, src });
-            return;
-          }
-          pendingResults.delete(id);
-          resolve(m);
-        });
-        speechWorker.postMessage({ type: 'speech', id, audio, src, tgt, skipMT: serverMT() }, [audio.buffer]);
-      });
-      if (serverMT() && res.text && res.type !== 'dropped') {
-        res.translation = (await server.translate(res.text, src, tgt)).translation;
-      }
-    }
+    res = await server.speechToTranslation(audio, src, tgt);
   } catch (err) {
     bubble.remove();
     toast(`Translation failed: ${err.message}`);
     return;
   }
-  if (res.type === 'dropped' || !res.text) {
+  if (!res.text) {
     bubble.remove();
     return;
   }
   const processMs = Math.round(performance.now() - endedAt);
   updateBubble(bubble, res.text, res.translation);
   call.sendData({ t: 'seg', id, src, tgt, text: res.text, translation: res.translation, processMs });
+  $('#device').textContent = `server · ASR ${res.timings?.asr_ms ?? '?'} ms · MT ${res.timings?.mt_ms ?? '?'} ms`;
 }
 
 // ---------------------------------------------------------------- hearing
@@ -227,22 +92,15 @@ async function onPeerData(msg) {
   updateBubble(b, msg.text, msg.translation);
   if (msg.tgt !== myLang() || !msg.translation) return; // sent before a language switch
   const onStart = () => recordLatency(msg.processMs, Math.round(performance.now() - receivedAt));
-  const tts = ttsModel(myLang(), state.device);
-  if (tts.webspeech) {
-    if (!playback.speak(msg.translation, LANGS[myLang()].bcp47, { onStart }) && !state.warnedVoice) {
-      state.warnedVoice = true;
-      toast(`No ${LANGS[myLang()].name} voice is installed on this system — showing captions only. Add one in your OS speech settings.`);
-    }
-    return;
-  }
   let first = true;
-  pendingResults.set(msg.id, (m) => {
-    if (m.type !== 'audio') return;
-    playback.enqueuePCM(m.audio, m.sampling_rate, first ? { onStart } : {});
-    first = false;
-    if (m.last) pendingResults.delete(msg.id);
-  });
-  voiceWorker.postMessage({ type: 'speak', id: msg.id, text: msg.translation, lang: myLang() });
+  try {
+    await server.speak(msg.translation, myLang(), (audio, sr) => {
+      playback.enqueuePCM(audio, sr, first ? { onStart } : {});
+      first = false;
+    });
+  } catch (err) {
+    toast(`Voice failed: ${err.message}`);
+  }
 }
 
 function recordLatency(senderMs, receiverMs) {
@@ -275,35 +133,6 @@ function updateBubble(el, text, translation) {
   while (box.children.length > 60) box.firstChild.remove();
 }
 
-function renderProgress() {
-  const box = $('#progress');
-  box.innerHTML = '';
-  for (const [key, files] of state.progress) {
-    let loaded = 0, total = 0;
-    for (const [l, t] of Object.values(files)) { loaded += l || 0; total += t || 0; }
-    const pct = total ? Math.round((loaded / total) * 100) : 0;
-    const row = document.createElement('div');
-    row.className = 'prog';
-    row.innerHTML = `<span>${labelFor(key)}</span><progress max="100" value="${pct}"></progress><span>${total ? `${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB` : 'cached / starting…'}</span>`;
-    box.appendChild(row);
-  }
-  $('#join').disabled = !isCoreReady();
-}
-
-function labelFor(key) {
-  if (key === 'asr') return 'Speech recognition';
-  if (key.startsWith('mt:')) { const [a, b] = key.slice(3).split('-'); return `Translate ${LANGS[a].name} → ${LANGS[b].name}`; }
-  if (key.startsWith('tts:')) return `${LANGS[key.slice(4)].name} voice`;
-  return key;
-}
-
-function isCoreReady() {
-  const tts = state.ready.has(`tts:${myLang()}`);
-  if (useServerASR()) return tts;
-  if (!localMT()) return tts && state.ready.has('asr');
-  return tts && state.ready.has('asr') && state.ready.has(`mt:${myLang()}-${targetLang()}`);
-}
-
 function setSpeaking(on) {
   $('#me-tile').classList.toggle('speaking', on);
 }
@@ -318,14 +147,13 @@ function toast(text) {
 
 function renderLobby() {
   $('#room').value = state.room;
+  $('#api-key').value = state.apiKey;
+  $('#key-row').hidden = !state.keyRequired;
   document.querySelectorAll('input[name=role]').forEach((r) => (r.checked = r.value === state.role));
   document.querySelectorAll('input[name=lang]').forEach((r) => (r.checked = r.value === state.intlLang));
   $('#lang-pick').hidden = state.role !== 'intl';
-  $('#mode').value = state.mode;
   $('#headphones').checked = state.headphones;
-  $('#asr-tier').value = asrTier();
-  $('#mt-profile').value = state.mtProfile;
-  $('#prepare').disabled = !state.role;
+  $('#prepare').disabled = !state.role || (state.keyRequired && !state.apiKey);
   $('#plan').innerHTML = state.role
     ? planSummary().map(([k, v]) => `<div><b>${k}</b><span>${v}</span></div>`).join('')
     : '';
@@ -335,36 +163,66 @@ function shareLink() {
   const other = state.role === 'zh' ? 'intl' : 'zh';
   const u = new URL(location.href);
   u.search = new URLSearchParams({ room: state.room, role: other }).toString();
+  u.hash = state.apiKey && $('#share-key').checked ? `k=${encodeURIComponent(state.apiKey)}` : '';
   return u.toString();
 }
 
 // ---------------------------------------------------------------- lobby actions
 document.querySelectorAll('input[name=role]').forEach((r) => r.addEventListener('change', () => { state.role = r.value; renderLobby(); }));
 document.querySelectorAll('input[name=lang]').forEach((r) => r.addEventListener('change', () => { state.intlLang = r.value; renderLobby(); }));
-$('#mt-profile').addEventListener('change', (e) => { state.mtProfile = e.target.value; localStorage.setItem('bc.mt', state.mtProfile); renderLobby(); });
-$('#mode').addEventListener('change', (e) => { state.mode = e.target.value; localStorage.setItem('bc.mode', state.mode); renderLobby(); });
-$('#asr-tier').addEventListener('change', (e) => { state.asrTier = e.target.value; localStorage.setItem('bc.asr', state.asrTier); renderLobby(); });
+$('#api-key').addEventListener('input', (e) => {
+  state.apiKey = e.target.value.trim();
+  localStorage.setItem('bc.key', state.apiKey);
+  server.setKey(state.apiKey);
+  renderLobby();
+});
+$('#share-key').addEventListener('change', () => ($('#share').value = shareLink()));
 $('#headphones').addEventListener('change', (e) => { state.headphones = e.target.checked; localStorage.setItem('bc.headphones', state.headphones ? '1' : '0'); });
 $('#room').addEventListener('input', (e) => (state.room = e.target.value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)));
+
+const AUDIO = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 };
+
+// Camera is optional: if it is busy or missing, the call continues with voice and captions.
+async function openMedia() {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: AUDIO,
+    });
+  } catch (err) {
+    if (!['NotReadableError', 'NotFoundError', 'OverconstrainedError', 'AbortError'].includes(err.name)) throw err;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO });
+    toast('Camera unavailable (in use by another app or tab?) — joining with voice only.');
+    return stream;
+  }
+}
+
+function mediaErrorText(err) {
+  if (err.name === 'NotAllowedError') return 'Allow camera and microphone in the address bar, then try again.';
+  if (err.name === 'NotReadableError')
+    return 'Your microphone is in use by another app or tab (WhatsApp, Zoom, Teams, another BridgeCall tab). Close it and try again.';
+  if (err.name === 'NotFoundError') return 'No microphone found. Plug one in and try again.';
+  return `Setup failed: ${err.message}`;
+}
 
 $('#prepare').addEventListener('click', async () => {
   $('#prepare').disabled = true;
   document.querySelectorAll('#lobby fieldset').forEach((f) => (f.disabled = true));
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
+    localStream = await openMedia();
     $('#local-video').srcObject = localStream;
     $('#preview').hidden = false;
     $('#share').value = shareLink();
     $('#share-row').hidden = false;
-    renderProgress();
-    await prepareModels();
+    $('#share-key-row').hidden = !state.apiKey;
+    $('#join').textContent = 'Connecting to server…';
+    server.setKey(state.apiKey);
+    await server.connect();
     $('#join').disabled = false;
     $('#join').textContent = 'Join call';
   } catch (err) {
-    toast(err.name === 'NotAllowedError' ? 'Camera/microphone permission is required.' : `Setup failed: ${err.message}`);
+    toast(err instanceof DOMException ? mediaErrorText(err) : err.message);
+    $('#join').textContent = 'Join call';
     $('#prepare').disabled = false;
     document.querySelectorAll('#lobby fieldset').forEach((f) => (f.disabled = false));
   }
@@ -413,19 +271,10 @@ $('#join').addEventListener('click', async () => {
   }, 2000);
 });
 
-async function onPeer(peer) {
-  const prev = state.peerLang;
+function onPeer(peer) {
   state.peerLang = peer.lang;
   $('#peer-lang').textContent = LANGS[peer.lang].label;
   $('#status').textContent = '';
-  if (state.role === 'zh' && prev !== peer.lang && localMT()) {
-    const key = `mt:zh-${peer.lang}`;
-    if (!state.ready.has(key)) {
-      toast(`They switched to ${LANGS[peer.lang].name} — loading translator…`);
-      renderProgress();
-      await loadMT('zh', peer.lang).catch(() => {});
-    }
-  }
 }
 
 // ---------------------------------------------------------------- in-call controls
@@ -440,10 +289,6 @@ document.querySelectorAll('#lang-switch button').forEach((b) => b.addEventListen
   $('#my-lang').textContent = LANGS[lang].label;
   call.setLang(lang);
   playback.stopAll();
-  const jobs = [loadTTS(lang)];
-  if (localMT()) jobs.push(loadMT(lang, 'zh'));
-  if (jobs.some(() => true)) renderProgress();
-  await Promise.all(jobs).catch((err) => toast(err.message));
 }));
 
 $('#mic').addEventListener('click', (e) => {
@@ -464,18 +309,18 @@ $('#hangup').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------- boot
+server.addEventListener('closed', (e) => { if (call) toast(`${e.detail.message} — reconnecting…`); });
 (async () => {
   try {
     const cfg = await fetch('/api/config').then((r) => r.json());
     state.iceServers = cfg.iceServers;
-    state.serverInference = cfg.serverInference;
-    $('#mode option[value=server]').disabled = !cfg.serverInference;
-    if (!cfg.serverInference && state.mode === 'server') state.mode = 'auto';
+    state.keyRequired = cfg.keyRequired !== false;
+    if (!cfg.serverInference) toast('This server has no translation models loaded.');
   } catch {
     state.iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
   }
-  if (!navigator.gpu) $('#gpu-note').hidden = false;
+  server.setKey(state.apiKey);
   renderLobby();
 })();
 
-window.__bridgecall = { state, speechWorker, voiceWorker, playback, get call() { return call; }, get capture() { return capture; } }; // debugging/tests
+window.__bridgecall = { state, server, playback, get call() { return call; }, get capture() { return capture; } }; // debugging/tests

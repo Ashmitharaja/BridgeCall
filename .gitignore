@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 models/server/
 .pytest_cache/
+data/
+*.db
+cloudflare/node_modules/
+cloudflare/.wrangler/

@@ -1,16 +1,20 @@
-# Production stack: TLS (Caddy) + app + TURN relay (coturn).
-#   DOMAIN=call.example.com TURN_SECRET=$(openssl rand -hex 32) docker compose up -d
-#   docker compose --profile cpu up -d     # in-browser inference only (small image)
-#   docker compose --profile gpu up -d     # + batched GPU inference fallback
+# Production stack: TLS (Caddy) + BridgeCall model server + TURN relay (coturn).
+#   DOMAIN=call.example.com TURN_SECRET=$(openssl rand -hex 32) ADMIN_TOKEN=$(openssl rand -hex 24) \
+#     docker compose --profile cpu up -d      # CPU
+#   docker compose --profile gpu up -d        # NVIDIA GPU instead
+# Create an API key:  docker compose exec app python -m server.keys create "my laptop"
 services:
   app:
     build: .
-    profiles: ["cpu"]
     restart: unless-stopped
     environment: &appenv
       TURN_URLS: "turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp"
       TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      API_KEYS: ${API_KEYS:-}
       ALLOWED_ORIGINS: https://${DOMAIN}
+    volumes: ["bc-data:/data"]
+    profiles: ["cpu"]
 
   app-gpu:
     build: { context: ., dockerfile: Dockerfile.gpu }
@@ -19,6 +23,7 @@ services:
       <<: *appenv
       MAX_BATCH: "16"
       MAX_WAIT_MS: "15"
+    volumes: ["bc-data:/data"]
     deploy:
       resources:
         reservations:
@@ -48,4 +53,5 @@ services:
       --denied-peer-ip=192.168.0.0-192.168.255.255
 
 volumes:
+  bc-data:
   caddy-data:

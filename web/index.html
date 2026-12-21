@@ -4,17 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>BridgeCall — 中文 ⇄ தமிழ் / English live video translation</title>
-  <meta name="description" content="Video calls with real-time speech translation between Chinese and Tamil or English, running on your own device." />
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="preconnect" href="https://huggingface.co" crossorigin />
-  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js" crossorigin />
+  <meta name="description" content="Video calls with real-time speech translation between Chinese and Tamil or English." />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <main id="lobby" class="lobby">
     <header class="brand">
       <h1>BridgeCall</h1>
-      <p>Talk face to face across <b>中文</b> and <b>தமிழ் / English</b>. Speech is recognised, translated and voiced on your own device.</p>
+      <p>Talk face to face across <b>中文</b> and <b>தமிழ் / English</b>. Your speech is recognised, translated and voiced in real time — nothing to download.</p>
     </header>
 
     <section class="card">
@@ -32,44 +29,25 @@
 
       <fieldset class="row">
         <label>Room <input id="room" autocomplete="off" spellcheck="false" /></label>
-        <label>Inference
-          <select id="mode">
-            <option value="auto">Auto</option>
-            <option value="browser">This device</option>
-            <option value="server">GPU server</option>
-          </select>
-        </label>
-        <label>Recognition
-          <select id="asr-tier">
-            <option value="accurate">Accurate</option>
-            <option value="fast">Fastest</option>
-          </select>
-        </label>
-        <label>Translation
-          <select id="mt-profile">
-            <option value="quality">Best (NLLB)</option>
-            <option value="lite">Lite (smaller)</option>
-          </select>
-        </label>
+        <label id="key-row" class="grow">API key <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="bc_…" /></label>
         <label class="check"><input type="checkbox" id="headphones" /> I'm wearing headphones</label>
       </fieldset>
 
       <div id="plan" class="plan"></div>
-      <p id="gpu-note" class="note" hidden>This browser has no WebGPU, so models run on the CPU (slower). Chrome or Edge 121+ is recommended.</p>
 
       <div id="preview" class="preview" hidden><video id="local-video" autoplay playsinline muted></video></div>
-      <div id="progress" class="progress"></div>
       <div id="share-row" class="row share" hidden>
         <input id="share" readonly />
         <button id="copy" type="button" class="ghost">Copy invite</button>
       </div>
+      <label id="share-key-row" class="check fine-check" hidden><input type="checkbox" id="share-key" checked /> Include my API key in the invite (the other person needs one to translate)</label>
 
       <div class="actions">
         <button id="prepare" type="button" disabled>Get ready</button>
-        <button id="join" type="button" class="primary" disabled>Loading models…</button>
+        <button id="join" type="button" class="primary" disabled>Join call</button>
       </div>
     </section>
-    <footer class="fine">Audio never leaves your device in “This device” mode — only text is sent to the other person.</footer>
+    <footer class="fine">Your speech is sent to the BridgeCall server only to be translated; video goes directly to the other person.</footer>
   </main>
 
   <main id="call" class="call" hidden>

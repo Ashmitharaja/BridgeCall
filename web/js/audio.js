@@ -1,87 +1,97 @@
-// Audio in and out: speech segmentation on my mic (Silero VAD) and a playback queue for
-// translated speech that ducks the other person's original voice while it plays.
-import { VAD_URL, ORT_URL, VAD_OPTIONS, MAX_SEGMENT_MS } from './config.js';
+// Audio in and out: speech segmentation on my mic (energy-based, no model download) and a
+// playback queue for translated speech that ducks the other person's original voice.
+import { VAD } from './config.js';
 
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    if (document.querySelector(`script[src="${src}"]`)) return resolve();
-    const s = document.createElement('script');
-    s.src = src;
-    s.crossOrigin = 'anonymous';
-    s.onload = resolve;
-    s.onerror = () => reject(new Error(`failed to load ${src}`));
-    document.head.appendChild(s);
-  });
-}
+const FRAME_MS = 20; // capture-worklet.js posts 320-sample frames at 16 kHz
 
 export class SpeechCapture extends EventTarget {
   constructor(track) {
     super();
-    this.track = track.clone(); // own clone: pausing VAD never mutes the call itself
-    this.vad = null;
+    this.track = track.clone(); // own clone: gating never mutes the call itself
     this.gated = false;
-    this._speechStart = 0;
-    this._flushTimer = null;
+    this.ctx = null;
+    this._reset();
+    this.floor = -55; // running noise floor, dBFS
+  }
+
+  _reset() {
+    this.inSpeech = false;
+    this.frames = [];
+    this.voiced = 0;
+    this.silent = 0;
+    this.run = 0;
+    this.pre = [];
   }
 
   async start() {
-    await loadScript(`${ORT_URL}ort.wasm.min.js`);
-    await loadScript(`${VAD_URL}bundle.min.js`);
-    const stream = new MediaStream([this.track]);
-    this.vad = await window.vad.MicVAD.new({
-      ...VAD_OPTIONS,
-      baseAssetPath: VAD_URL,
-      onnxWASMBasePath: ORT_URL,
-      ortConfig: (ort) => {
-        ort.env.wasm.numThreads = 1; // 2 MB model; threads only add startup cost
-        ort.env.logLevel = 'error';
-      },
-      submitUserSpeechOnPause: true,
-      getStream: async () => stream,
-      pauseStream: async () => {},
-      resumeStream: async () => stream,
-      onSpeechStart: () => {
-        this._speechStart = performance.now();
-        this.dispatchEvent(new Event('speechstart'));
-      },
-      onSpeechRealStart: () => {
-        clearTimeout(this._flushTimer);
-        // A long monologue would delay everything until the speaker pauses; cut it so
-        // translation keeps flowing (pause+start makes the VAD emit what it has).
-        this._flushTimer = setTimeout(() => this._forceFlush(), MAX_SEGMENT_MS);
-      },
-      onVADMisfire: () => this.dispatchEvent(new Event('misfire')),
-      onSpeechEnd: (audio) => {
-        clearTimeout(this._flushTimer);
-        const endedAt = performance.now();
-        if (this._dropNext) {
-          this._dropNext = false;
-          return;
-        }
-        this.dispatchEvent(new CustomEvent('segment', { detail: { audio, endedAt } }));
-      },
-    });
-    await this.vad.start();
+    this.ctx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+    await this.ctx.audioWorklet.addModule(new URL('./capture-worklet.js', import.meta.url));
+    const src = this.ctx.createMediaStreamSource(new MediaStream([this.track]));
+    const node = new AudioWorkletNode(this.ctx, 'frame-capture', { numberOfInputs: 1, numberOfOutputs: 0 });
+    node.port.onmessage = (e) => this._frame(e.data);
+    src.connect(node);
+    if (this.ctx.state !== 'running') await this.ctx.resume();
   }
 
-  async _forceFlush() {
-    if (!this.vad || this.gated) return;
-    await this.vad.pause();
-    await this.vad.start();
+  _frame(f) {
+    if (this.gated) return;
+    let sum = 0;
+    for (let i = 0; i < f.length; i++) sum += f[i] * f[i];
+    const db = 10 * Math.log10(sum / f.length + 1e-10);
+    // Noise floor follows quiet frames quickly and loud ones very slowly.
+    if (!this.inSpeech) this.floor = db < this.floor ? 0.8 * this.floor + 0.2 * db : 0.998 * this.floor + 0.002 * db;
+    const loud = db > Math.max(this.floor + VAD.marginDb, VAD.minDb);
+
+    if (!this.inSpeech) {
+      this.pre.push(f);
+      if (this.pre.length > VAD.preRollMs / FRAME_MS) this.pre.shift();
+      this.run = loud ? this.run + 1 : 0;
+      if (this.run >= VAD.startMs / FRAME_MS) {
+        this.inSpeech = true;
+        this.frames = this.pre.slice();
+        this.pre = [];
+        this.voiced = this.run;
+        this.silent = 0;
+        this._t0 = performance.now();
+        this.dispatchEvent(new Event('speechstart'));
+      }
+      return;
+    }
+    this.frames.push(f);
+    if (loud) {
+      this.voiced++;
+      this.silent = 0;
+    } else {
+      this.silent++;
+    }
+    const tooLong = this.frames.length * FRAME_MS >= VAD.maxSegmentMs;
+    if (this.silent * FRAME_MS >= VAD.endSilenceMs || tooLong) this._emit(tooLong);
+  }
+
+  _emit(continuing) {
+    const keep = this.frames.length - Math.max(0, this.silent - VAD.tailMs / FRAME_MS);
+    const frames = this.frames.slice(0, keep);
+    const voicedMs = this.voiced * FRAME_MS;
+    if (continuing) {
+      this.frames = [];
+      this.voiced = 0;
+      this.silent = 0;
+    } else this._reset();
+    if (voicedMs < VAD.minSpeechMs) {
+      if (!continuing) this.dispatchEvent(new Event('misfire'));
+      return;
+    }
+    const audio = new Float32Array(frames.length * 320);
+    frames.forEach((fr, i) => audio.set(fr, i * 320));
+    this.dispatchEvent(new CustomEvent('segment', { detail: { audio, endedAt: performance.now() } }));
   }
 
   // While translated speech plays through speakers, ignore the mic so the app never
   // translates its own output (not needed with headphones).
-  async setGated(on) {
-    if (!this.vad || this.gated === on) return;
+  setGated(on) {
+    if (this.gated === on) return;
     this.gated = on;
-    if (on) {
-      this._dropNext = true; // pause() would submit the partial segment; discard it
-      await this.vad.pause();
-      this._dropNext = false;
-    } else {
-      await this.vad.start();
-    }
+    this._reset(); // drop any half-captured segment
   }
 
   setMuted(muted) {
@@ -89,8 +99,7 @@ export class SpeechCapture extends EventTarget {
   }
 
   destroy() {
-    clearTimeout(this._flushTimer);
-    this.vad?.destroy();
+    this.ctx?.close();
     this.track.stop();
   }
 }
@@ -162,58 +171,20 @@ export class Playback extends EventTarget {
     this._setPlaying(true);
     if (meta.onStart) setTimeout(meta.onStart, Math.max(0, (startAt - this.ctx.currentTime) * 1000));
     src.onended = () => {
-      if (this.ctx.currentTime >= this.cursor - 0.03 && !this.speaking) this._release();
+      if (this.ctx.currentTime >= this.cursor - 0.03) this._release();
     };
-  }
-
-  // Platform voice (Chinese). Runs serially after any PCM already scheduled.
-  static voiceFor(bcp47) {
-    if (typeof speechSynthesis === 'undefined') return null;
-    const match = (v) => v.lang.replace('_', '-').toLowerCase().startsWith(bcp47.slice(0, 2).toLowerCase());
-    const voices = speechSynthesis.getVoices();
-    return voices.find((v) => match(v) && /natural|neural|online|google/i.test(v.name)) || voices.find(match) || null;
-  }
-
-  // Returns false when the system has no voice for the language (captions still show).
-  speak(text, bcp47, meta = {}) {
-    if (!Playback.voiceFor(bcp47)) return false;
-    const run = () => {
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = bcp47;
-      u.voice = Playback.voiceFor(bcp47);
-      u.rate = 1.05;
-      u.onstart = () => meta.onStart?.();
-      const done = () => {
-        clearTimeout(watchdog);
-        if (!speechSynthesis.pending && !speechSynthesis.speaking) {
-          this.speaking = false;
-          this._release();
-        }
-      };
-      u.onend = u.onerror = done;
-      // Some engines never fire onend; never leave the mic gated because of it.
-      const watchdog = setTimeout(() => { this.speaking = false; this._release(); }, 1500 + text.length * 250);
-      this.speaking = true;
-      this._setPlaying(true);
-      speechSynthesis.speak(u);
-    };
-    const wait = Math.max(0, (this.cursor - this.ctx.currentTime) * 1000);
-    wait > 0 ? setTimeout(run, wait) : run();
-    return true;
   }
 
   _release() {
     clearTimeout(this._tail);
     // Short tail so the room echo of the last word doesn't re-trigger the mic.
     this._tail = setTimeout(() => {
-      if (this.ctx.currentTime >= this.cursor - 0.03 && !this.speaking) this._setPlaying(false);
+      if (this.ctx.currentTime >= this.cursor - 0.03) this._setPlaying(false);
     }, 250);
   }
 
   stopAll() {
-    speechSynthesis.cancel();
     this.cursor = 0;
-    this.speaking = false;
     this._setPlaying(false);
   }
 }
